@@ -1,0 +1,90 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talk to Asha, Meridian Bank</title>
+<style>
+:root{--ink:#10243a;--bg:#eef3f4;--paper:#fff;--accent:#c2185b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Trebuchet MS",system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:24px 16px}h1{margin:0;font-size:2rem}
+#cards{display:flex;gap:12px;margin:24px 0;flex-wrap:wrap}
+.c{flex:1 1 200px;aspect-ratio:1.586;border-radius:12px;padding:14px;color:#fff;display:flex;flex-direction:column;justify-content:space-between;background:#0f6b63;opacity:.7;transition:.3s}
+.c:nth-child(2){background:#2b2f77}.c:nth-child(3){background:#8a4b0f}
+.c.on{opacity:1;transform:translateY(-6px);outline:4px solid var(--accent)}
+button{font:inherit;font-weight:700;border:0;border-radius:99px;padding:14px 32px;background:var(--accent);color:#fff;cursor:pointer}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+#log{background:var(--paper);border-radius:12px;padding:16px;margin-top:20px;height:300px;overflow:auto}
+#log p{margin:0 0 10px}small{display:block;margin-top:12px}
+</style>
+<main><h1>Talk to Asha</h1><p>Meridian Bank’s AI card advisor. Ask in English or Hindi.</p>
+<div id="cards"></div>
+<button id="go">Start call</button> <span id="status" role="status"></span>
+<div id="log" aria-live="polite"></div>
+<small>Demo with a fictional bank. Audio is processed by Google, which may use it to improve its products. Use made-up personal details, and never share an OTP, PIN or card number.</small></main>
+<script>
+const $=id=>document.getElementById(id);let call=null;
+fetch("/api/cards").then(r=>r.json()).then(list=>list.forEach(c=>{const d=document.createElement("div");d.className="c";d.id=c.id;
+ d.innerHTML=`<b>${c.name}</b><span>Annual fee ₹${c.annualFee}</span>`;$("cards").append(d);}));
+let line=null;
+function say(who,text){
+ if(line?.who!==who){const p=document.createElement("p"),b=document.createElement("b"),s=document.createElement("span");
+  b.textContent=who+": ";p.append(b,s);$("log").append(p);line={who,s};}
+ line.s.textContent+=text;$("log").scrollTop=1e9;
+}
+function stop(msg="Call ended"){
+ const c=call;if(!c)return;call=null;clearTimeout(c.timer);c.mic?.getTracks().forEach(t=>t.stop());c.ws?.close();c.ctx.close();
+ $("go").textContent="Start call";$("status").textContent=msg;
+}
+const worklet=`registerProcessor("mic",class extends AudioWorkletProcessor{constructor(){super();this.b=new Int16Array(2048);this.n=0}
+process(i){for(const v of i[0][0]||[]){this.b[this.n++]=Math.max(-1,Math.min(1,v))*32767;if(this.n===2048){this.port.postMessage(this.b.slice().buffer);this.n=0}}return true}})`;
+const b64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf)));
+function play(c,data){
+ const bytes=Uint8Array.from(atob(data),x=>x.charCodeAt(0)),pcm=new Int16Array(bytes.buffer);
+ const buf=c.ctx.createBuffer(1,pcm.length,24000);buf.getChannelData(0).set(Float32Array.from(pcm,v=>v/32768));
+ const src=c.ctx.createBufferSource();src.buffer=buf;src.connect(c.ctx.destination);
+ c.next=Math.max(c.next,c.ctx.currentTime+.05);src.start(c.next);c.next+=buf.duration;
+ c.playing.add(src);src.onended=()=>c.playing.delete(src);
+}
+const hush=c=>{c.playing.forEach(s=>s.stop());c.playing.clear();c.next=0;};
+async function runTools(c,calls){
+ const functionResponses=[];
+ for(const f of calls){let out;
+  try{if(f.name==="show_card") document.querySelectorAll(".c").forEach(d=>d.classList.toggle("on",d.id===f.args.cardId));
+   out=await(await fetch("/api/tool",{method:"POST",body:JSON.stringify({name:f.name,args:f.args})})).json();
+   if(f.name==="save_lead"&&out.ok){line=null;say("Saved","reference "+out.ref);}
+  }catch{out={error:"Tool failed"};}
+  functionResponses.push({id:f.id,name:f.name,response:out});
+ }
+ if(call===c) c.ws.send(JSON.stringify({toolResponse:{functionResponses}}));
+}
+async function startMic(c){
+ await c.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:"application/javascript"})));
+ const node=new AudioWorkletNode(c.ctx,"mic");c.ctx.createMediaStreamSource(c.mic).connect(node);
+ node.port.onmessage=e=>call===c&&c.ws.readyState===1&&c.ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(e.data),mimeType:"audio/pcm;rate="+c.ctx.sampleRate}}}));
+}
+$("go").onclick=async()=>{
+ if(call) return stop();
+ const c=call={ctx:new AudioContext(),next:0,playing:new Set()};line=null;
+ $("go").textContent="End call";$("status").textContent="Connecting…";
+ try{
+  c.mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+  const s=await(await fetch("/api/session",{method:"POST"})).json();
+  if(!s.token) throw new Error(s.error);
+  if(call!==c) return c.mic.getTracks().forEach(t=>t.stop());
+  const ws=c.ws=new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token="+s.token);
+  ws.binaryType="arraybuffer";
+  ws.onopen=()=>ws.send(JSON.stringify({setup:{model:s.model}}));
+  ws.onclose=e=>call===c&&stop("Call dropped"+(e.reason?": "+e.reason:""));
+  ws.onmessage=async e=>{
+   if(call!==c) return;
+   const m=JSON.parse(typeof e.data==="string"?e.data:new TextDecoder().decode(e.data));
+   if(m.setupComplete){await startMic(c);$("status").textContent="Live. Speak any time.";
+    ws.send(JSON.stringify({realtimeInput:{text:"The call has connected. Greet the customer."}}));}
+   const sc=m.serverContent;
+   if(sc){if(sc.interrupted) hush(c);
+    if(sc.inputTranscription?.text) say("You",sc.inputTranscription.text);
+    if(sc.outputTranscription?.text) say("Asha",sc.outputTranscription.text);
+    sc.modelTurn?.parts?.forEach(p=>p.inlineData&&play(c,p.inlineData.data));}
+   if(m.toolCall) runTools(c,m.toolCall.functionCalls);
+  };
+  c.timer=setTimeout(()=>stop("Five-minute demo limit reached"),3e5);
+ }catch(e){stop(e.message);}
+};
+</script></html>
